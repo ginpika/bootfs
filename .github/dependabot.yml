@@ -4,6 +4,18 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      apache-ratis:
+        patterns:
+          - "org.apache.ratis:ratis-*"
+        exclude-patterns:
+          - "org.apache.ratis:ratis-thirdparty-*"
+      apache-lucene:
+        patterns:
+          - "org.apache.lucene:*"
+      apache-httpcomponents:
+        patterns:
+          - "org.apache.httpcomponents:*"
   - package-ecosystem: github-actions
     directory: /
     schedule:

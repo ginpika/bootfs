@@ -5,6 +5,7 @@ import cc.ginpika.bootfs.core.ResourceUrls;
 import cc.ginpika.bootfs.domain.dto.FileObject;
 import cc.ginpika.bootfs.kernel.cluster.NodeIdentity;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.Strings;
 import org.springframework.stereotype.Service;
 import javax.annotation.PostConstruct;
 import java.io.IOException;
@@ -96,7 +97,7 @@ public class LocalFileInventory {
         String[] words=Arrays.stream(q.split("\\s+")).filter(s -> !s.isBlank() && !s.startsWith("meta:")).toArray(String[]::new);
         List<FileObject> files=this.files.values().stream()
             .filter(f -> all || (StringUtils.isBlank(f.getCopyOf()) && StringUtils.isBlank(f.getParent())))
-            .filter(f -> Arrays.stream(words).allMatch(w -> StringUtils.containsIgnoreCase(f.getFileName(),w) || StringUtils.containsIgnoreCase(f.getUuid(),w)))
+            .filter(f -> Arrays.stream(words).allMatch(w -> Strings.CI.contains(f.getFileName(),w) || Strings.CI.contains(f.getUuid(),w)))
             .sorted(Comparator.comparing(FileObject::getCreatedAt,Comparator.nullsLast(Comparator.reverseOrder())).thenComparing(FileObject::getUuid))
             .collect(Collectors.toList());
         List<FileObject> page=files.stream().skip(offset).limit(limit).collect(Collectors.toList());

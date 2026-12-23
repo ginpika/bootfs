@@ -10,6 +10,7 @@ import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 import lombok.RequiredArgsConstructor;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.Strings;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -25,7 +26,7 @@ class FileListQuery {
     private final FederationService federation;
 
     FileListResponse page(int offset, int size, String query, String tags) {
-        if (StringUtils.containsIgnoreCase(query, "meta:local")) {
+        if (Strings.CI.contains(query, "meta:local")) {
             var page = inventory.searchCached(offset, size, query.replaceAll("(?i)meta:local", "").trim());
             var rows = page.rows().stream().map(file -> FileListResponse.Row.fromInventory(file,
                     ResourceUrls.file(file.getUuid()), inventory.buildThumbUrl(file.getUuid()))).toList();

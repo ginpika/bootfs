@@ -24,7 +24,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     outputs:
       repository: ${{ steps.names.outputs.repository }}
       candidate: ${{ steps.names.outputs.candidate }}
@@ -38,7 +38,20 @@ jobs:
           echo "repository=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
           echo "candidate=build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
       - name: Validate workflows
-        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="$tmp_dir/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o "$archive"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$tmp_dir" actionlint
+          "$tmp_dir/actionlint" -color
       - name: Check container smoke script
         run: shellcheck -s sh scripts/smoke-container.sh
       - name: Set up Java for kernel and integration tests
@@ -48,8 +61,22 @@ jobs:
           java-version: '17'
           cache: maven
           cache-dependency-path: pom.xml
-      - name: Verify embedded kernel and resource lifecycle
-        run: mvn -B -ntp test
+      - name: Verify embedded kernel, tests, and packaging
+        run: |
+          mvn -B -ntp package \
+            -Daether.connector.connectTimeout=30000 \
+            -Daether.connector.requestTimeout=60000 \
+            -Daether.connector.http.retryHandler.count=5
+      - name: Print failing Surefire reports
+        if: failure()
+        run: |
+          shopt -s nullglob
+          for report in target/surefire-reports/*.txt; do
+            if grep -Eq 'FAILURE!|ERROR!' "$report"; then
+              echo "=== $report ==="
+              cat "$report"
+            fi
+          done
 
   build:
     needs: verify
@@ -82,12 +109,13 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           load: true
           provenance: false
+          sbom: false
           tags: bootfs:smoke
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: ${{ !inputs.no-cache && format('type=gha,scope=bootfs-{0}', matrix.arch) || '' }}
-          cache-to: ${{ !inputs.no-cache && format('type=gha,scope=bootfs-{0},mode=max', matrix.arch) || '' }}
+          cache-to: ${{ !inputs.no-cache && github.event_name != 'pull_request' && format('type=gha,scope=bootfs-{0},mode=max,ignore-error=true', matrix.arch) || '' }}
           no-cache: ${{ inputs.no-cache == true }}
       - name: Verify startup, file upload, search, and persistence
         run: sh scripts/smoke-container.sh bootfs:smoke linux/${{ matrix.arch }}
@@ -101,8 +129,18 @@ jobs:
       - name: Push tested candidate
         if: github.event_name != 'pull_request'
         run: |
+          set -euo pipefail
           docker tag bootfs:smoke "$IMAGE:$CANDIDATE"
-          docker push "$IMAGE:$CANDIDATE"
+          delay=5
+          for attempt in 1 2 3 4; do
+            if docker push "$IMAGE:$CANDIDATE"; then
+              exit 0
+            fi
+            if (( attempt == 4 )); then exit 1; fi
+            echo "docker push failed (attempt $attempt/4), retrying in ${delay}s..." >&2
+            sleep "$delay"
+            delay=$((delay * 2))
+          done
 
   publish:
     if: github.event_name != 'pull_request'
@@ -131,9 +169,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           current=false
           if [[ "$GITHUB_REF_TYPE" == branch ]]; then
-            head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/${GITHUB_REF#refs/}" --jq '.object.sha')
+            head=""
+            delay=3
+            for attempt in 1 2 3 4; do
+              if head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/${GITHUB_REF#refs/}" --jq '.object.sha'); then
+                break
+              fi
+              if (( attempt == 4 )); then exit 1; fi
+              echo "gh api freshness check failed (attempt $attempt/4), retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
             if [[ "$head" == "$GITHUB_SHA" ]]; then current=true; fi
           fi
           echo "current=$current" >> "$GITHUB_OUTPUT"
@@ -152,14 +201,26 @@ jobs:
             type=raw,value=latest,enable=${{ steps.fresh.outputs.current == 'true' && github.ref_name == github.event.repository.default_branch }}
       - name: Assemble and verify both architectures
         run: |
-          docker buildx imagetools create --tag "$IMAGE:sha-$GITHUB_SHA" \
+          set -euo pipefail
+          retry() {
+            local delay=5 attempt
+            for attempt in 1 2 3 4; do
+              if "$@"; then return 0; fi
+              if (( attempt == 4 )); then return 1; fi
+              echo "Command failed (attempt $attempt/4), retrying in ${delay}s: $*" >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+          }
+          retry docker buildx imagetools create --tag "$IMAGE:sha-$GITHUB_SHA" \
             "$IMAGE:$CANDIDATE-amd64" "$IMAGE:$CANDIDATE-arm64"
-          docker buildx imagetools inspect --raw "$IMAGE:sha-$GITHUB_SHA" | \
-            jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]'
+          manifest=$(retry docker buildx imagetools inspect --raw "$IMAGE:sha-$GITHUB_SHA")
+          jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]' <<< "$manifest"
       - name: Promote tested revision
         env:
           RELEASE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
+          set -euo pipefail
           args=()
           while IFS= read -r tag; do
             if [[ -n "$tag" && "$tag" != "$IMAGE:sha-$GITHUB_SHA" ]]; then
@@ -167,6 +228,15 @@ jobs:
             fi
           done <<< "$RELEASE_TAGS"
           if (( ${#args[@]} )); then
-            docker buildx imagetools create "${args[@]}" "$IMAGE:sha-$GITHUB_SHA"
+            delay=5
+            for attempt in 1 2 3 4; do
+              if docker buildx imagetools create "${args[@]}" "$IMAGE:sha-$GITHUB_SHA"; then
+                break
+              fi
+              if (( attempt == 4 )); then exit 1; fi
+              echo "imagetools promote failed (attempt $attempt/4), retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
           fi
           echo "Both architectures passed container checks. Deploy with BOOTFS_IMAGE=$IMAGE:sha-$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

@@ -18,7 +18,7 @@
 		<snakeyaml.version>2.5</snakeyaml.version>
 		<tomcat.version>9.0.123</tomcat.version>
 		<ratis.version>3.3.1</ratis.version>
-		<lucene.version>9.12.3</lucene.version>
+		<lucene.version>10.6.1</lucene.version>
 		<httpcomponents.version>4.5.14</httpcomponents.version>
 	</properties>
 	<dependencies>
